@@ -186,8 +186,12 @@ const runScript = (body) => {
   `;
   const options = { encoding: 'utf8', timeout: 10000 };
   const result = spawnSync(process.execPath, ['-e', script], options);
+  let log = '';
+  for (const name of fs.readdirSync(dir)) {
+    log += fs.readFileSync(path.join(dir, name), 'utf8');
+  }
   fs.rmSync(dir, { recursive: true, force: true });
-  return result;
+  return { ...result, log };
 };
 
 module.exports = {

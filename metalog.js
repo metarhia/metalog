@@ -26,6 +26,8 @@ const LOG_TAGS = ['log', 'info', 'warn', 'debug', 'error'];
 
 const ROLLOVER_RETRY = metautil.duration('1m');
 
+const CRASH_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGUSR2'];
+
 const METALOG_FILE = /^\d{4}-\d{2}-\d{2}-W.+\.log$/;
 
 const TAG_COLOR = {
@@ -186,6 +188,10 @@ class BufferedStream extends EventEmitter {
     return promise;
   }
 
+  unref() {
+    this.#flushTimer.unref();
+  }
+
   flushSync() {
     if (this.#size === 0) return;
     const { fd } = this.#writable;
@@ -260,6 +266,44 @@ class BufferedStream extends EventEmitter {
     if (this.listenerCount('error') > 0) this.emit('error', error);
   }
 }
+
+const crashBuffers = new Set();
+
+const saveBuffers = () => {
+  for (const buffer of crashBuffers) {
+    try {
+      buffer.flushSync();
+    } catch (error) {
+      console.error(error);
+    }
+  }
+};
+
+const onCrashSignal = async (signal) => {
+  const hasOtherListeners = process.listenerCount(signal) > 1;
+  if (hasOtherListeners) return void saveBuffers();
+  process.off(signal, onCrashSignal);
+  const flushing = [...crashBuffers].map((buffer) => buffer.flush());
+  await Promise.allSettled(flushing);
+  saveBuffers();
+  process.kill(process.pid, signal);
+};
+
+const addCrashBuffer = (buffer) => {
+  if (crashBuffers.size === 0) {
+    process.on('exit', saveBuffers);
+    for (const signal of CRASH_SIGNALS) {
+      process.prependListener(signal, onCrashSignal);
+    }
+  }
+  crashBuffers.add(buffer);
+};
+
+const removeCrashBuffer = (buffer) => {
+  if (!crashBuffers.delete(buffer) || crashBuffers.size > 0) return;
+  process.off('exit', saveBuffers);
+  for (const signal of CRASH_SIGNALS) process.off(signal, onCrashSignal);
+};
 
 class Formatter {
   #worker = 'W0';
@@ -470,14 +514,13 @@ class Logger extends EventEmitter {
   #toStdout = null;
   #buffer = null;
   #formatter = null;
-  #exitHandler = null;
   #opened = false;
   #lifecycle = Promise.resolve();
 
   constructor(options) {
     super();
     this.#options = options;
-    const { workerId, createStream, keepDays, home, crash, json } = options;
+    const { workerId, createStream, keepDays, home, json } = options;
     const { toFile = LOG_TAGS, toStdout = LOG_TAGS } = options;
     this.path = path.resolve(options.path);
     this.home = home ? path.resolve(home) : undefined;
@@ -488,11 +531,6 @@ class Logger extends EventEmitter {
     if (createStream) this.#createStream = createStream;
     if (typeof keepDays === 'number' && keepDays >= 0) {
       this.#keepDays = keepDays;
-    }
-    if (crash === 'flush') {
-      this.#exitHandler = () => {
-        if (this.#buffer) this.#buffer.flushSync();
-      };
     }
     this.#fsEnabled = toFile.length !== 0;
     const formatterOptions = { json, worker: this.#worker, home: this.home };
@@ -574,7 +612,6 @@ class Logger extends EventEmitter {
     }
     this.#opened = true;
     this.active = true;
-    if (this.#exitHandler) process.on('exit', this.#exitHandler);
     if (this.#fsEnabled) await this.rotate();
     return this;
   }
@@ -590,7 +627,6 @@ class Logger extends EventEmitter {
       if (buffer) await this.#closeFile(buffer, file);
     } finally {
       this.#buffer = null;
-      if (this.#exitHandler) process.off('exit', this.#exitHandler);
       this.emit('close');
     }
   }
@@ -619,6 +655,7 @@ class Logger extends EventEmitter {
     this.#rolloverTimer = setTimeout(() => {
       this.#enqueue(() => this.#rollover());
     }, delay);
+    if (this.#options.crash === 'flush') this.#rolloverTimer.unref();
   }
 
   async #openFile() {
@@ -643,16 +680,24 @@ class Logger extends EventEmitter {
       const message = `Can't write log file: ${file}, ${cause.message}`;
       this.emit('error', new Error(message, { cause }));
     });
-    const { writeBuffer, flushInterval } = this.#options;
+    const { writeBuffer, flushInterval, crash } = this.#options;
     const buffer = new BufferedStream({ stream, writeBuffer, flushInterval });
     buffer.on('error', (error) => this.#report(error));
     this.#file = file;
     this.#buffer = buffer;
     this.#scheduleRollover(getNextReopen());
+    if (crash === 'flush') {
+      addCrashBuffer(buffer);
+      buffer.unref();
+    }
   }
 
   async #closeFile(buffer, file) {
-    await buffer.close();
+    try {
+      await buffer.close();
+    } finally {
+      removeCrashBuffer(buffer);
+    }
     const isReopened = this.#buffer !== buffer && this.#file === file;
     if (isReopened) return;
     try {

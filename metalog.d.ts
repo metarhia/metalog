@@ -37,6 +37,7 @@ export class BufferedStream extends EventEmitter {
   write(chunk: Buffer | string): void;
   flush(callback?: (error?: Error) => void): Promise<void>;
   flushSync(): void;
+  unref(): void;
   close(): Promise<void>;
 }
 

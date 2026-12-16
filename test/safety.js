@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const fsp = fs.promises;
 const path = require('node:path');
 const util = require('node:util');
-const { once } = require('node:events');
+const EventEmitter = require('node:events');
 
 const { Logger, BufferedStream } = require('..');
 const {
@@ -20,6 +20,8 @@ const {
   withFakeMidnight,
   runScript,
 } = require('./helpers.js');
+
+const { once } = EventEmitter;
 
 const nextTick = () =>
   new Promise((resolve) => {
@@ -299,47 +301,31 @@ test.describe('logger safety', { concurrency: 1 }, () => {
 
   test('concurrent open shares one in-flight open', async () => {
     const dir = await createTempDir();
-    let count = 0;
-    let holdNext = false;
-    let held = null;
-    const logger = await Logger.create(
-      fileOptions(dir, {
-        createStream() {
-          count += 1;
-          const stream = new ControllableWritable({ open: !holdNext });
-          if (holdNext) held = stream;
-          return stream;
-        },
-      }),
-    );
-    logger.on('error', () => {});
-    await logger.close();
-    holdNext = true;
-    count = 0;
-    const first = logger.open();
-    let secondSettled = false;
-    const second = logger.open().then(() => {
-      secondSettled = true;
-    });
+    const streams = [];
+    const events = new EventEmitter();
+    const createStream = () => {
+      const stream = new ControllableWritable({ open: streams.length === 0 });
+      streams.push(stream);
+      events.emit('stream', stream);
+      return stream;
+    };
+    const logger = await Logger.create(fileOptions(dir, { createStream }));
     try {
-      for (let i = 0; i < 20; i++) {
-        if (held) break;
-        await nextTick();
-      }
-      assert.ok(held);
-      assert.equal(secondSettled, false);
-      assert.equal(count, 1);
-      held.emit('open');
-      await Promise.all([first, second]);
-      assert.equal(count, 1);
+      await logger.close();
+      const created = once(events, 'stream');
+      let isSettled = false;
+      const opening = Promise.all([logger.open(), logger.open()]);
+      opening.then(() => {
+        isSettled = true;
+      });
+      await created;
+      await nextTick();
+      assert.equal(isSettled, false);
+      streams[1].emit('open');
+      await opening;
+      assert.equal(streams.length, 2);
       assert.equal(logger.active, true);
     } finally {
-      for (let i = 0; i < 20; i++) {
-        if (held) break;
-        await nextTick();
-      }
-      if (held) held.emit('open');
-      await Promise.allSettled([first, second]);
       await logger.close();
       await removeTempDir(dir);
     }
@@ -634,24 +620,78 @@ test.describe('logger safety', { concurrency: 1 }, () => {
     assert.match(stderr, /disk full/);
   });
 
-  test('crash flush saves lines on exit and exception', () => {
-    const endings = ['process.exit(0)', `throw new Error('crash')`];
-    for (const ending of endings) {
-      const { stdout } = runScript(`
-        const options = { path: dir, toStdout: [], crash: 'flush' };
-        Logger.create(options).then((logger) => {
-          process.on('exit', () => {
-            const [name] = fs.readdirSync(dir);
-            console.log(fs.readFileSync(path.join(dir, name), 'utf8'));
-          });
-          logger.console.info('last-line');
-          setImmediate(() => {
-            ${ending};
-          });
-        });
-      `);
-      assert.match(stdout, /last-line/);
+  const crashScript = (ending) => `
+    const options = { path: dir, toStdout: [], crash: 'flush' };
+    process.on('exit', () => console.log('exit event'));
+    Logger.create(options).then((logger) => {
+      for (let i = 0; i < 5000; i++) logger.console.info('line', i);
+      logger.console.info('last-line');
+      ${ending}
+    });
+  `;
+
+  const countLines = (log) => log.trimEnd().split('\n').length;
+
+  test('crash flush saves lines and keeps exit status', () => {
+    const cases = [
+      { ending: '', status: 0 },
+      { ending: 'process.exit(3);', status: 3 },
+      { ending: `setImmediate(() => { throw new Error('x'); });`, status: 1 },
+      { ending: `Promise.reject(new Error('x'));`, status: 1 },
+    ];
+    for (const { ending, status } of cases) {
+      const result = runScript(crashScript(ending));
+      assert.equal(result.status, status, ending);
+      assert.equal(countLines(result.log), 5001, ending);
+      assert.match(result.log, /last-line/);
     }
+  });
+
+  const isWindows = process.platform === 'win32';
+
+  test('crash flush saves lines on signals', { skip: isWindows }, () => {
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGUSR2']) {
+      const ending = `
+        process.kill(process.pid, '${signal}');
+        setTimeout(() => {}, 5000);
+      `;
+      const result = runScript(crashScript(ending));
+      assert.equal(result.signal, signal);
+      assert.equal(countLines(result.log), 5001);
+    }
+  });
+
+  test('crash flush respects signal handlers', { skip: isWindows }, () => {
+    const result = runScript(`
+      process.once('SIGTERM', () => {
+        setTimeout(() => {
+          console.log('graceful');
+          process.exit(7);
+        }, 50);
+      });
+      ${crashScript(`process.kill(process.pid, 'SIGTERM');
+        setTimeout(() => {}, 5000);`)}
+    `);
+    assert.equal(result.status, 7);
+    assert.match(result.stdout, /graceful/);
+    assert.equal(countLines(result.log), 5001);
+  });
+
+  test('crash flush removes process listeners on close', async () => {
+    const dir = await createTempDir();
+    const events = ['exit', 'SIGINT', 'SIGTERM', 'SIGUSR2'];
+    const count = () => events.map((name) => process.listenerCount(name));
+    const before = count();
+    const options = fileOptions(dir, { crash: 'flush' });
+    const logger1 = await Logger.create(options);
+    const logger2 = await Logger.create({ ...options, workerId: 1 });
+    const opened = before.map((value) => value + 1);
+    assert.deepEqual(count(), opened);
+    await logger1.close();
+    assert.deepEqual(count(), opened);
+    await logger2.close();
+    assert.deepEqual(count(), before);
+    await removeTempDir(dir);
   });
 
   test('close followed by open leaves logger working', async () => {

@@ -24,7 +24,7 @@ const logger = await Logger.create({
   json: false, // print logs in JSON format (default: false)
   toFile: ['log', 'info', 'warn', 'debug', 'error'], // tags to file (default: all)
   toStdout: ['log', 'info', 'warn', 'debug', 'error'], // tags to stdout (default: all)
-  crash: 'flush', // write buffered lines synchronously on process exit
+  crash: 'flush', // save buffered lines before process termination
 });
 
 const { console } = logger;
@@ -107,7 +107,7 @@ All methods maintain the same behavior as Node.js native console, with output ro
 | `toFile`        | `string[]` | `['log', 'info', 'warn', 'debug', 'error']` | Log tags to write to file                           |
 | `toStdout`      | `string[]` | `['log', 'info', 'warn', 'debug', 'error']` | Log tags to write to stdout                         |
 | `createStream`  | `function` | `fs.createWriteStream`                      | Factory `(filePath, { flags: 'a' }) => stream`      |
-| `crash`         | `'flush'`  | `undefined`                                 | Write buffered lines on process `exit`              |
+| `crash`         | `'flush'`  | `undefined`                                 | Save buffered lines before process termination      |
 
 ### Log Tags
 
@@ -193,14 +193,14 @@ await logger.rotate();
 const logger = await Logger.create({
   path: './log',
   home: process.cwd(),
-  crash: 'flush', // Write buffered lines on process exit
+  crash: 'flush', // Save buffered lines before process termination
 });
 
 logger.on('error', (error) => {
   console.error('Logger error:', error.message);
 });
 
-// The application owns process signals
+// Optional with `crash: 'flush'`
 process.on('SIGTERM', async () => {
   await logger.close();
   process.exit(0);
@@ -346,8 +346,11 @@ const logger = await Logger.create({
 **Missing logs on shutdown:**
 
 - Call `await logger.close()` from the application's shutdown path
-- Set `crash: 'flush'` to save buffered lines on `process.exit()` and uncaught exceptions
-- Handle `SIGTERM` and `SIGINT` in the application: without a handler Node.js terminates with no `exit` event
+- Set `crash: 'flush'` to save buffered lines without `close()`: on normal exit, `process.exit()`, uncaught exceptions, `SIGINT`, `SIGTERM`, and `SIGUSR2`
+- `crash: 'flush'` never cancels termination: exit codes and signals stay the same, and if the application handles a signal itself, metalog only saves the buffer
+- `crash: 'flush'` does not keep the process alive: an open logger does not prevent normal exit
+- Nothing can be saved on `SIGKILL`, out of memory, or a native crash; worker threads do not receive signals, so stop them gracefully
+- Custom `createStream` without a file descriptor can not be saved synchronously on exit
 
 **Performance issues:**
 
