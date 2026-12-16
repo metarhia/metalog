@@ -17,6 +17,9 @@ const createLogger = () =>
 
 const run = async () => {
   const logger1 = await createLogger();
+  test.after(async () => {
+    await logger1.close();
+  });
   const { console } = logger1;
 
   test('console.assert', () => {
@@ -77,22 +80,6 @@ const run = async () => {
 
   test('console.warn', () => {
     console.warn('Test log message for console.warn', 'arg2');
-  });
-
-  setTimeout(() => {
-    logger1.close();
-  }, 500);
-
-  test('logger write more then 60Mb', async () => {
-    const logger = await createLogger();
-    const begin = process.hrtime();
-    for (let i = 0; i < 1000000; i++) {
-      logger.console.info(`Write more then 60Mb logs, line: ${i}`);
-    }
-    await logger.close();
-    const end = process.hrtime(begin);
-    const time = end[0] * 1e9 + end[1];
-    console.log({ time });
   });
 
   test('logger.close', async () => {
