@@ -24,32 +24,40 @@ const TIME_END = TIME_START + 'HH:MM:SS'.length;
 
 const LOG_TAGS = ['log', 'info', 'warn', 'debug', 'error'];
 
-const CRASH_EVENTS = [
-  'SIGTERM',
-  'SIGINT',
-  'SIGUSR1',
-  'SIGUSR2',
-  'uncaughtException',
-  'unhandledRejection',
-  'beforeExit',
-  'exit',
-];
+const ROLLOVER_RETRY = metautil.duration('1m');
 
-const TAG_COLOR = concolor({
+const CRASH_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGUSR2'];
+
+const METALOG_FILE = /^\d{4}-\d{2}-\d{2}-W.+\.log$/;
+
+const TAG_COLOR = {
   log: 'b,black/white',
   info: 'b,white/blue',
   warn: 'b,black/yellow',
   debug: 'b,white/green',
   error: 'b,yellow/red',
-});
+};
 
-const TEXT_COLOR = concolor({
+const TEXT_COLOR = {
   log: 'white',
   info: 'white',
   warn: 'b,yellow',
   debug: 'b,green',
   error: 'red',
-});
+};
+
+const createPainters = (styles) => {
+  const painters = {};
+  for (const tag of LOG_TAGS) {
+    const sample = concolor(styles[tag])('|');
+    const [open, close] = sample.split('|');
+    painters[tag] = (text) => open + text + close;
+  }
+  return painters;
+};
+
+const paintTag = createPainters(TAG_COLOR);
+const paintText = createPainters(TEXT_COLOR);
 
 const DEFAULT_FLAGS = {
   log: false,
@@ -71,6 +79,36 @@ const nowDays = () => {
   const m = now.getUTCMonth();
   const d = now.getUTCDate();
   return Math.floor(Date.UTC(y, m, d) / DAY_MILLISECONDS);
+};
+
+let lastTime = 0;
+let lastTimestamp = '';
+
+const getTimestamp = () => {
+  const now = Date.now();
+  if (now !== lastTime) {
+    lastTime = now;
+    lastTimestamp = new Date(now).toISOString();
+  }
+  return lastTimestamp;
+};
+
+const formatArgs = (args) => {
+  if (args.length === 1 && typeof args[0] === 'string') return args[0];
+  return util.format(...args);
+};
+
+const renderPretty = (worker, tag, message, timestamp) => {
+  const paint = paintText[tag];
+  const time = paint(timestamp.substring(TIME_START, TIME_END));
+  const id = paint(worker);
+  const mark = paintTag[tag](` ${tag.padEnd(TAG_LENGTH)}`);
+  return `${time}  ${id}  ${mark}  ${paint(message)}`;
+};
+
+const renderFile = (tag, message, timestamp) => {
+  const line = message.replaceAll('\n', LINE_SEPARATOR);
+  return `${timestamp} [${tag}] ${line}`;
 };
 
 const nameToDays = (fileName = '') => {
@@ -96,10 +134,14 @@ const getNextReopen = () => {
 class BufferedStream extends EventEmitter {
   #writable = null;
   #buffers = [];
+  #text = '';
   #size = 0;
   #threshold = DEFAULT_BUFFER_THRESHOLD;
-  #flushing = false;
   #flushTimer = null;
+  #waiting = [];
+  #writing = null;
+  #lossReported = false;
+  #closing = null;
 
   constructor(options = {}) {
     super();
@@ -109,54 +151,163 @@ class BufferedStream extends EventEmitter {
     if (writeBuffer) this.#threshold = writeBuffer;
     let flushEvery = DEFAULT_FLUSH_INTERVAL;
     if (flushInterval > 0) flushEvery = flushInterval;
-    this.#flushTimer = setInterval(() => void this.flush(), flushEvery);
+    this.#flushTimer = setInterval(() => {
+      if (this.#size > 0 && !this.#writing) this.#writeBatch();
+    }, flushEvery);
   }
 
-  write(buffer) {
-    this.#buffers.push(buffer);
-    this.#size += buffer.length;
-    if (this.#size >= this.#threshold) this.flush();
+  write(chunk) {
+    if (typeof chunk === 'string') {
+      this.#text += chunk;
+    } else {
+      this.#encodeText();
+      this.#buffers.push(chunk);
+    }
+    this.#size += chunk.length;
+    if (this.#size >= this.#threshold && !this.#writing) this.#writeBatch();
   }
 
   flush(callback) {
-    if (this.#flushing) {
-      if (callback) this.once('drain', callback);
-      return;
-    }
-    if (this.#size === 0) {
-      if (callback) callback();
-      return;
-    }
-    if (this.#writable.destroyed || this.#writable.closed) {
-      if (callback) callback();
-      return;
-    }
-    this.#flushing = true;
-    const buffer = Buffer.concat(this.#buffers);
-    this.#buffers.length = 0;
-    this.#size = 0;
-    this.#writable.write(buffer, (error) => {
-      this.#flushing = false;
-      if (!error && this.#size > 0) return void this.flush(callback);
-      this.emit('drain');
-      if (callback) callback(error);
+    let done = null;
+    const promise = new Promise((resolve, reject) => {
+      done = (error) => {
+        if (error) reject(error);
+        else resolve();
+        if (callback) callback(error);
+      };
     });
+    promise.catch(() => {});
+    if (this.#size > 0) {
+      this.#waiting.push(done);
+      if (!this.#writing) this.#writeBatch();
+    } else if (this.#writing) {
+      this.#writing.push(done);
+    } else {
+      done();
+    }
+    return promise;
   }
 
-  async close() {
+  unref() {
+    this.#flushTimer.unref();
+  }
+
+  flushSync() {
+    if (this.#size === 0) return;
+    const { fd } = this.#writable;
+    if (typeof fd !== 'number') {
+      if (!this.#writing) this.#writeBatch();
+      return;
+    }
+    const waiting = this.#waiting;
+    this.#waiting = [];
+    fs.appendFileSync(fd, this.#takeBatch());
+    for (const done of waiting) done();
+  }
+
+  close() {
+    if (!this.#closing) this.#closing = this.#close();
+    return this.#closing;
+  }
+
+  async #close() {
     clearInterval(this.#flushTimer);
-    return new Promise((resolve, reject) => {
-      this.flush((error) => {
-        if (error) return void reject(error);
-        this.#writable.end(resolve);
+    const writable = this.#writable;
+    if (writable.destroyed || writable.closed) {
+      if (this.#size > 0 && !this.#writing) this.#writeBatch();
+      return;
+    }
+    await this.flush();
+    await new Promise((resolve, reject) => {
+      writable.end((error) => {
+        if (error) reject(error);
+        else resolve();
       });
     });
   }
+
+  #encodeText() {
+    if (this.#text === '') return;
+    this.#buffers.push(Buffer.from(this.#text));
+    this.#text = '';
+  }
+
+  #takeBatch() {
+    this.#encodeText();
+    const buffers = this.#buffers;
+    this.#buffers = [];
+    this.#size = 0;
+    return buffers.length === 1 ? buffers[0] : Buffer.concat(buffers);
+  }
+
+  #writeBatch() {
+    const writable = this.#writable;
+    const batch = this.#takeBatch();
+    const waiting = this.#waiting;
+    this.#waiting = [];
+    if (writable.destroyed || writable.closed) {
+      const error = new Error('Buffered data is lost: stream is closed');
+      for (const done of waiting) done(error);
+      this.#reportLoss(error);
+      return;
+    }
+    this.#writing = waiting;
+    writable.write(batch, (error) => {
+      this.#writing = null;
+      if (this.#size > 0) this.#writeBatch();
+      else this.emit('drain');
+      for (const done of waiting) done(error);
+    });
+  }
+
+  #reportLoss(error) {
+    if (this.#lossReported) return;
+    this.#lossReported = true;
+    if (this.listenerCount('error') > 0) this.emit('error', error);
+  }
 }
+
+const crashBuffers = new Set();
+
+const saveBuffers = () => {
+  for (const buffer of crashBuffers) {
+    try {
+      buffer.flushSync();
+    } catch (error) {
+      console.error(error);
+    }
+  }
+};
+
+const onCrashSignal = async (signal) => {
+  const hasOtherListeners = process.listenerCount(signal) > 1;
+  if (hasOtherListeners) return void saveBuffers();
+  process.off(signal, onCrashSignal);
+  const flushing = [...crashBuffers].map((buffer) => buffer.flush());
+  await Promise.allSettled(flushing);
+  saveBuffers();
+  process.kill(process.pid, signal);
+};
+
+const addCrashBuffer = (buffer) => {
+  if (crashBuffers.size === 0) {
+    process.on('exit', saveBuffers);
+    for (const signal of CRASH_SIGNALS) {
+      process.prependListener(signal, onCrashSignal);
+    }
+  }
+  crashBuffers.add(buffer);
+};
+
+const removeCrashBuffer = (buffer) => {
+  if (!crashBuffers.delete(buffer) || crashBuffers.size > 0) return;
+  process.off('exit', saveBuffers);
+  for (const signal of CRASH_SIGNALS) process.off(signal, onCrashSignal);
+};
 
 class Formatter {
   #worker = 'W0';
-  #home = './';
+  #home = '';
 
   constructor(options = {}) {
     const { worker, home } = options;
@@ -165,45 +316,41 @@ class Formatter {
   }
 
   format(tag, indent, args) {
-    let line = util.format(...args);
+    let line = formatArgs(args);
     if (tag === 'error' || tag === 'debug') line = this.normalizeStack(line);
     return ' '.repeat(indent) + line;
   }
 
   formatPretty(tag, indent, args) {
-    const dateTime = new Date().toISOString();
     const message = this.format(tag, indent, args);
-    const normalColor = TEXT_COLOR[tag];
-    const markColor = TAG_COLOR[tag];
-    const time = normalColor(dateTime.substring(TIME_START, TIME_END));
-    const id = normalColor(this.#worker);
-    const mark = markColor(` ${tag.padEnd(TAG_LENGTH)}`);
-    const msg = normalColor(message);
-    return `${time}  ${id}  ${mark}  ${msg}`;
+    return renderPretty(this.#worker, tag, message, getTimestamp());
   }
 
   formatFile(tag, indent, args) {
-    const dateTime = new Date().toISOString();
     const message = this.format(tag, indent, args);
-    const msg = message.replaceAll('\n', LINE_SEPARATOR);
-    return `${dateTime} [${tag}] ${msg}`;
+    return renderFile(tag, message, getTimestamp());
   }
 
   formatJson(tag, indent, args) {
-    const timestamp = new Date().toISOString();
-    const json = { timestamp, worker: this.#worker, tag, message: null };
+    const timestamp = getTimestamp();
+    const worker = this.#worker;
+    const json = { timestamp, worker, tag, message: null };
     const head = args[0];
-    let start = 0;
+    let rest = args;
     if (metautil.isError(head)) {
       json.error = this.expandError(head);
-      start = 1;
+      rest = args.slice(1);
     } else if (head !== null && typeof head === 'object') {
-      Object.assign(json, head);
-      start = 1;
+      Object.assign(json, head, { timestamp, worker, tag });
+      rest = args.slice(1);
     }
-    const rest = start === 0 ? args : args.slice(start);
-    json.message = util.format(...rest);
-    return JSON.stringify(json);
+    json.message = formatArgs(rest);
+    try {
+      return JSON.stringify(json);
+    } catch {
+      const message = util.format(...args);
+      return JSON.stringify({ timestamp, worker, tag, message });
+    }
   }
 
   normalizeStack(stack) {
@@ -360,32 +507,32 @@ class Logger extends EventEmitter {
   #createStream = fs.createWriteStream;
   #options = null;
   #keepDays = DEFAULT_KEEP_DAYS;
-  #stream = null;
-  #rotationTimer = null;
+  #rolloverTimer = null;
   #file = '';
   #fsEnabled = false;
   #toFile = null;
   #toStdout = null;
   #buffer = null;
   #formatter = null;
-  #exitHandler = null;
+  #opened = false;
+  #lifecycle = Promise.resolve();
 
   constructor(options) {
     super();
     this.#options = options;
-    const { workerId, createStream, keepDays, home, crash, json } = options;
+    const { workerId, createStream, keepDays, home, json } = options;
     const { toFile = LOG_TAGS, toStdout = LOG_TAGS } = options;
     this.path = path.resolve(options.path);
     this.home = home ? path.resolve(home) : undefined;
     this.console = new Console(this);
     if (workerId) this.#worker = `W${workerId}`;
-    if (toFile) this.#toFile = logTags(toFile);
-    if (toStdout) this.#toStdout = logTags(toStdout);
+    this.#toFile = logTags(toFile);
+    this.#toStdout = logTags(toStdout);
     if (createStream) this.#createStream = createStream;
-    if (keepDays) this.#keepDays = keepDays;
-    if (crash === 'flush') this.#setupCrashHandling();
+    if (typeof keepDays === 'number' && keepDays >= 0) {
+      this.#keepDays = keepDays;
+    }
     this.#fsEnabled = toFile.length !== 0;
-    this.#buffer = null;
     const formatterOptions = { json, worker: this.#worker, home: this.home };
     this.#formatter = new Formatter(formatterOptions);
     return this.open();
@@ -395,149 +542,183 @@ class Logger extends EventEmitter {
     return new Logger(options);
   }
 
-  async open() {
-    if (this.active) return this;
-    this.active = true;
-    if (!this.#fsEnabled) return this;
-    await this.#createDir();
-    const fileName = `${metautil.nowDate()}-${this.#worker}.log`;
-    this.#file = path.join(this.path, fileName);
-    const nextReopen = getNextReopen();
-    this.#rotationTimer = setTimeout(() => {
-      this.once('close', () => {
-        this.open();
-      });
-      this.close().catch((error) => {
-        this.emit('error', error);
-      });
-    }, nextReopen);
-    if (this.#keepDays) await this.rotate();
-    const stream = this.#createStream(this.#file, { flags: 'a' });
-    this.#stream = stream;
-    const { writeBuffer, flushInterval } = this.#options;
-    this.#buffer = new BufferedStream({ writeBuffer, stream, flushInterval });
-    stream.on('error', (error) => {
-      const errorMsg = `Can't open log file: ${this.#file}, ${error.message}`;
-      this.emit('error', new Error(errorMsg));
-    });
-    await EventEmitter.once(stream, 'open');
-    return this;
+  open() {
+    return this.#enqueue(() => this.#open());
   }
 
-  async close() {
-    if (!this.active) return;
-    this.#removeCrashHandling();
-    if (!this.#fsEnabled) {
-      this.active = false;
-      this.emit('close');
-      return;
-    }
-    clearTimeout(this.#rotationTimer);
-    this.#rotationTimer = null;
+  close() {
     this.active = false;
-    const stream = this.#stream;
-    const buffer = this.#buffer;
-    this.#buffer = null;
-    if (buffer && stream && !stream.destroyed && !stream.closed) {
-      await buffer.close();
-    }
-    this.emit('close');
-    if (!this.#file) return;
-    try {
-      const stats = await fsp.stat(this.#file);
-      if (stats.size === 0) {
-        await fsp.unlink(this.#file).catch((error) => {
-          this.emit('error', error);
-        });
-      }
-    } catch (error) {
-      this.emit('error', error);
-    }
+    return this.#enqueue(() => this.#close());
   }
 
   async rotate() {
-    if (!this.#keepDays) return;
-    const now = nowDays();
-    const finish = [];
+    if (this.#keepDays === 0) return;
+    const today = nowDays();
     try {
       const files = await fsp.readdir(this.path);
-      for (const fileName of files) {
-        if (metautil.fileExt(fileName) !== 'log') continue;
-        const fileAge = now - nameToDays(fileName);
-        if (fileAge < this.#keepDays) continue;
-        const filePath = path.join(this.path, fileName);
-        const promise = fsp.unlink(filePath).catch(() => {});
-        finish.push(promise);
-      }
-      await Promise.allSettled(finish);
-    } catch (error) {
-      process.stdout.write(`${error.stack}\n`);
-      this.emit('error', error);
-    }
-  }
-
-  async #createDir() {
-    try {
-      await fsp.mkdir(this.path, { recursive: true });
-    } catch (cause) {
-      const error = new Error(`Can not create directory: ${this.path}`, {
-        cause,
+      const expired = files.filter((fileName) => {
+        if (!METALOG_FILE.test(fileName)) return false;
+        return today - nameToDays(fileName) >= this.#keepDays;
       });
-      this.emit('error', error);
-      throw error;
+      await Promise.all(expired.map((fileName) => this.#remove(fileName)));
+    } catch (error) {
+      this.#report(error);
     }
   }
 
   write(tag, indent, args) {
     const toStdout = this.#toStdout[tag];
-    const toFile = this.#toFile[tag] && this.#buffer;
+    const toFile = this.#toFile[tag] && this.active;
     if (!toStdout && !toFile) return;
+    const formatter = this.#formatter;
     if (this.#options.json) {
-      const line = `${this.#formatter.formatJson(tag, indent, args)}\n`;
+      const line = `${formatter.formatJson(tag, indent, args)}\n`;
       if (toStdout) process.stdout.write(line);
-      if (toFile) this.#buffer.write(Buffer.from(line));
-    } else {
-      if (toStdout) {
-        const pretty = this.#formatter.formatPretty(tag, indent, args);
-        process.stdout.write(`${pretty}\n`);
-      }
-      if (toFile) {
-        const file = this.#formatter.formatFile(tag, indent, args);
-        this.#buffer.write(Buffer.from(`${file}\n`));
-      }
+      if (toFile) this.#buffer.write(line);
+      return;
+    }
+    const timestamp = getTimestamp();
+    const message = formatter.format(tag, indent, args);
+    if (toStdout) {
+      const line = renderPretty(this.#worker, tag, message, timestamp);
+      process.stdout.write(`${line}\n`);
+    }
+    if (toFile) {
+      this.#buffer.write(`${renderFile(tag, message, timestamp)}\n`);
     }
   }
 
   flush(callback) {
-    if (!this.active) {
-      if (callback) callback();
+    if (this.#buffer) return this.#buffer.flush(callback);
+    if (callback) callback();
+    return Promise.resolve();
+  }
+
+  #enqueue(operation) {
+    const result = this.#lifecycle.then(operation);
+    this.#lifecycle = result.catch(() => {});
+    return result;
+  }
+
+  async #open() {
+    if (this.#opened) return this;
+    if (this.#fsEnabled) {
+      try {
+        await this.#openFile();
+      } catch (error) {
+        if (this.listenerCount('error') > 0) this.emit('error', error);
+        throw error;
+      }
+    }
+    this.#opened = true;
+    this.active = true;
+    if (this.#fsEnabled) await this.rotate();
+    return this;
+  }
+
+  async #close() {
+    if (!this.#opened) return;
+    this.#opened = false;
+    this.active = false;
+    clearTimeout(this.#rolloverTimer);
+    const buffer = this.#buffer;
+    const file = this.#file;
+    try {
+      if (buffer) await this.#closeFile(buffer, file);
+    } finally {
+      this.#buffer = null;
+      this.emit('close');
+    }
+  }
+
+  async #rollover() {
+    if (!this.active) return;
+    const buffer = this.#buffer;
+    const file = this.#file;
+    try {
+      await this.#openFile();
+    } catch (error) {
+      this.#scheduleRollover(ROLLOVER_RETRY);
+      this.#report(error);
       return;
     }
-    if (!this.#buffer) {
-      if (callback) callback();
-      return;
+    try {
+      await this.#closeFile(buffer, file);
+    } catch (error) {
+      this.#report(error);
     }
-    this.#buffer.flush((error) => {
-      if (error) this.emit('error', error);
-      if (callback) callback(error);
+    this.emit('close');
+    await this.rotate();
+  }
+
+  #scheduleRollover(delay) {
+    this.#rolloverTimer = setTimeout(() => {
+      this.#enqueue(() => this.#rollover());
+    }, delay);
+    if (this.#options.crash === 'flush') this.#rolloverTimer.unref();
+  }
+
+  async #openFile() {
+    try {
+      await fsp.mkdir(this.path, { recursive: true });
+    } catch (cause) {
+      const message = `Can not create directory: ${this.path}`;
+      throw new Error(message, { cause });
+    }
+    const file = path.join(
+      this.path,
+      `${metautil.nowDate()}-${this.#worker}.log`,
+    );
+    const stream = this.#createStream(file, { flags: 'a' });
+    try {
+      await EventEmitter.once(stream, 'open');
+    } catch (cause) {
+      const message = `Can't open log file: ${file}, ${cause.message}`;
+      throw new Error(message, { cause });
+    }
+    stream.on('error', (cause) => {
+      const message = `Can't write log file: ${file}, ${cause.message}`;
+      this.emit('error', new Error(message, { cause }));
     });
-  }
-
-  #setupCrashHandling() {
-    this.#exitHandler = () => {
-      if (this.active) this.flush();
-    };
-    for (const event of CRASH_EVENTS) {
-      process.on(event, this.#exitHandler);
+    const { writeBuffer, flushInterval, crash } = this.#options;
+    const buffer = new BufferedStream({ stream, writeBuffer, flushInterval });
+    buffer.on('error', (error) => this.#report(error));
+    this.#file = file;
+    this.#buffer = buffer;
+    this.#scheduleRollover(getNextReopen());
+    if (crash === 'flush') {
+      addCrashBuffer(buffer);
+      buffer.unref();
     }
   }
 
-  #removeCrashHandling() {
-    if (!this.#exitHandler) return;
-    for (const event of CRASH_EVENTS) {
-      process.removeListener(event, this.#exitHandler);
+  async #closeFile(buffer, file) {
+    try {
+      await buffer.close();
+    } finally {
+      removeCrashBuffer(buffer);
     }
-    this.#exitHandler = null;
+    const isReopened = this.#buffer !== buffer && this.#file === file;
+    if (isReopened) return;
+    try {
+      const { size } = await fsp.stat(file);
+      if (size === 0) await fsp.unlink(file);
+    } catch (error) {
+      if (error.code !== 'ENOENT') this.#report(error);
+    }
+  }
+
+  async #remove(fileName) {
+    try {
+      await fsp.unlink(path.join(this.path, fileName));
+    } catch (error) {
+      if (error.code !== 'ENOENT') this.#report(error);
+    }
+  }
+
+  #report(error) {
+    if (this.listenerCount('error') > 0) this.emit('error', error);
+    else process.emitWarning(error);
   }
 }
 

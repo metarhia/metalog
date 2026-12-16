@@ -34,7 +34,7 @@ test('Console basic methods', async () => {
   console.warn('Warning message');
   console.clear();
 
-  logger.close();
+  await logger.close();
 });
 
 test('Console timing methods', async () => {
@@ -53,7 +53,7 @@ test('Console timing methods', async () => {
   console.timeLog('label2', 'Still running');
   console.timeEnd('label2');
 
-  logger.close();
+  await logger.close();
 });
 
 test('Console group nesting', async () => {
@@ -74,7 +74,7 @@ test('Console group nesting', async () => {
   console.log('Message 3');
   console.groupEnd();
 
-  logger.close();
+  await logger.close();
 });
 
 test('Console assert with false condition', async () => {
@@ -90,7 +90,7 @@ test('Console assert with false condition', async () => {
   console.assert(false, 'This should trigger an error log');
   console.assert(false);
 
-  logger.close();
+  await logger.close();
 });
 
 test('Console count with multiple labels', async () => {
@@ -109,7 +109,7 @@ test('Console count with multiple labels', async () => {
   console.countReset('label1');
   console.count('label1');
 
-  logger.close();
+  await logger.close();
 });
 
 test('Console table with properties', async () => {
@@ -130,7 +130,7 @@ test('Console table with properties', async () => {
   console.table(data);
   console.table(data, ['name', 'age']);
 
-  logger.close();
+  await logger.close();
 });
 
 test('Console timeLog with non-existent label', async () => {
@@ -145,7 +145,7 @@ test('Console timeLog with non-existent label', async () => {
 
   console.timeLog('non-existent-label', 'This should warn');
 
-  logger.close();
+  await logger.close();
 });
 
 test('Console trace with stack', async () => {
@@ -160,7 +160,7 @@ test('Console trace with stack', async () => {
 
   console.trace('Trace message with stack');
 
-  logger.close();
+  await logger.close();
 });
 
 test('Console dir with options', async () => {
@@ -177,7 +177,7 @@ test('Console dir with options', async () => {
   console.dir(obj);
   console.dir(obj, { depth: 1 });
 
-  logger.close();
+  await logger.close();
 });
 
 test('Console groupEnd without group', async () => {
@@ -193,7 +193,7 @@ test('Console groupEnd without group', async () => {
   console.groupEnd();
   console.groupEnd();
 
-  logger.close();
+  await logger.close();
 });
 
 test('Console with different log tags', async () => {
@@ -212,5 +212,5 @@ test('Console with different log tags', async () => {
   console.error('Error message');
   console.debug('Debug message');
 
-  logger.close();
+  await logger.close();
 });

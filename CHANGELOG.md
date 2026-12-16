@@ -2,6 +2,20 @@
 
 ## [Unreleased][unreleased]
 
+- Return promise from `flush()`, callback is still supported
+- Report write errors from `flush()` and lost data on a closed stream
+- Save buffered lines on exit, exceptions and signals when `crash: 'flush'`
+- Do not cancel process termination when `crash: 'flush'`
+- Serialize `open()`, `close()` and midnight rollover
+- Keep lines written during midnight rollover
+- Support `keepDays: 0` to disable log files cleanup
+- Delete only files created by metalog and report cleanup errors
+- Protect `timestamp`, `worker` and `tag` in JSON records
+- Log records that can not be serialized to JSON as text
+- Accept strings in `BufferedStream.write()`, add `flushSync()`, `unref()`
+- Optimize formatting and buffering
+- Do not strip `./` from errors and debug messages without `home`
+
 ## [4.0.4-prerelease][] - 2026-08-17
 
 - Flush writes that arrive during an in-flight flush
