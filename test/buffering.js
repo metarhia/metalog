@@ -1,110 +1,61 @@
 'use strict';
 
 const test = require('node:test');
-const fs = require('node:fs');
-const path = require('node:path');
+const assert = require('node:assert/strict');
 
-const { BufferedStream } = require('../metalog.js');
+const { BufferedStream } = require('..');
+const { HOUR_MS, ControllableWritable } = require('./helpers.js');
 
-test('BufferedStream with stream', async () => {
-  const logDir = './log';
-  if (!fs.existsSync(logDir)) {
-    fs.mkdirSync(logDir, { recursive: true });
-  }
-  const fileName = path.join(logDir, '2025-09-06-W0.log');
-  const stream = fs.createWriteStream(fileName, { flags: 'a' });
-  const bufferedStream = new BufferedStream({
+test('flush callback runs after the writable accepts bytes', async () => {
+  const stream = new ControllableWritable();
+  stream.hold = true;
+  const buffered = new BufferedStream({
     stream,
-    writeBuffer: 1024,
-    flushInterval: 1000,
+    writeBuffer: 1024 * 1024,
+    flushInterval: HOUR_MS,
   });
-
-  bufferedStream.write(Buffer.from('Test message 1\n'));
-  bufferedStream.write(Buffer.from('Test message 2\n'));
-
-  await new Promise((resolve) => {
-    bufferedStream.flush((error) => {
-      if (error) throw error;
-      resolve();
+  buffered.write(Buffer.from('one\n'));
+  let called = false;
+  const pending = new Promise((resolve, reject) => {
+    buffered.flush((error) => {
+      called = true;
+      if (error) reject(error);
+      else resolve();
     });
   });
-
-  await bufferedStream.close();
-  stream.destroy();
+  await new Promise((resolve) => {
+    setImmediate(resolve);
+  });
+  assert.equal(called, false);
+  stream.release();
+  await pending;
+  assert.equal(stream.text(), 'one\n');
+  await buffered.close();
 });
 
-test('BufferedStream timer management', async () => {
-  const logDir = './log';
-  if (!fs.existsSync(logDir)) {
-    fs.mkdirSync(logDir, { recursive: true });
-  }
-  const fileName = path.join(logDir, '2025-09-06-W1.log');
-  const stream = fs.createWriteStream(fileName, { flags: 'a' });
-  const bufferedStream = new BufferedStream({
+test('writes at the threshold reach the writable', async () => {
+  const stream = new ControllableWritable();
+  const buffered = new BufferedStream({
+    stream,
+    writeBuffer: 8,
+    flushInterval: HOUR_MS,
+  });
+  buffered.write(Buffer.from('12345'));
+  assert.equal(stream.text(), '');
+  buffered.write(Buffer.from('67890'));
+  assert.equal(stream.text(), '1234567890');
+  await buffered.close();
+});
+
+test('close flushes pending bytes and ends the writable', async () => {
+  const stream = new ControllableWritable();
+  const buffered = new BufferedStream({
     stream,
     writeBuffer: 1024,
-    flushInterval: 100,
+    flushInterval: HOUR_MS,
   });
-
-  bufferedStream.write(Buffer.from('Timer test message\n'));
-
-  await new Promise((resolve) => {
-    setTimeout(resolve, 200);
-  });
-
-  await bufferedStream.close();
-  stream.destroy();
-});
-
-test('BufferedStream auto-flush on threshold', async () => {
-  const logDir = './log';
-  if (!fs.existsSync(logDir)) {
-    fs.mkdirSync(logDir, { recursive: true });
-  }
-  const fileName = path.join(logDir, '2025-09-06-W2.log');
-  const stream = fs.createWriteStream(fileName, { flags: 'a' });
-  const bufferedStream = new BufferedStream({
-    stream,
-    writeBuffer: 100,
-    flushInterval: 1000,
-  });
-
-  for (let i = 0; i < 10; i++) {
-    bufferedStream.write(Buffer.from(`Message ${i}\n`));
-  }
-
-  await new Promise((resolve) => {
-    setTimeout(resolve, 100);
-  });
-  await bufferedStream.close();
-  stream.destroy();
-});
-
-test('BufferedStream multiple writes', async () => {
-  const logDir = './log';
-  if (!fs.existsSync(logDir)) {
-    fs.mkdirSync(logDir, { recursive: true });
-  }
-  const fileName = path.join(logDir, '2025-09-06-W3.log');
-  const stream = fs.createWriteStream(fileName, { flags: 'a' });
-  const bufferedStream = new BufferedStream({
-    stream,
-    writeBuffer: 1024,
-    flushInterval: 1000,
-  });
-
-  const messages = ['Message 1', 'Message 2', 'Message 3'];
-  for (const message of messages) {
-    bufferedStream.write(Buffer.from(`${message}\n`));
-  }
-
-  await new Promise((resolve) => {
-    bufferedStream.flush((error) => {
-      if (error) throw error;
-      resolve();
-    });
-  });
-
-  await bufferedStream.close();
-  stream.destroy();
+  buffered.write(Buffer.from('left\n'));
+  await buffered.close();
+  assert.equal(stream.text(), 'left\n');
+  assert.equal(stream.ended, true);
 });

@@ -24,7 +24,7 @@ const logger = await Logger.create({
   json: false, // print logs in JSON format (default: false)
   toFile: ['log', 'info', 'warn', 'debug', 'error'], // tags to file (default: all)
   toStdout: ['log', 'info', 'warn', 'debug', 'error'], // tags to stdout (default: all)
-  crash: 'flush', // flush buffer on signals, exceptions, beforeExit, and exit
+  crash: 'flush', // write buffered lines synchronously on process exit
 });
 
 const { console } = logger;
@@ -107,7 +107,7 @@ All methods maintain the same behavior as Node.js native console, with output ro
 | `toFile`        | `string[]` | `['log', 'info', 'warn', 'debug', 'error']` | Log tags to write to file                           |
 | `toStdout`      | `string[]` | `['log', 'info', 'warn', 'debug', 'error']` | Log tags to write to stdout                         |
 | `createStream`  | `function` | `fs.createWriteStream`                      | Factory `(filePath, { flags: 'a' }) => stream`      |
-| `crash`         | `'flush'`  | `undefined`                                 | Flush on signals, exceptions, `beforeExit`, `exit`  |
+| `crash`         | `'flush'`  | `undefined`                                 | Write buffered lines on process `exit`              |
 
 ### Log Tags
 
@@ -127,14 +127,9 @@ Metalog supports five log tags that can be filtered independently for file and c
 const logger = await Logger.create({
   path: './log',
   home: process.cwd(),
-  createStream: (filePath) => {
-    // Custom compression stream
-    const fs = require('fs');
-    const zlib = require('zlib');
-    const gzip = zlib.createGzip();
-    const writeStream = fs.createWriteStream(filePath + '.gz');
-    return gzip.pipe(writeStream);
-  },
+  // Must return a writable stream that emits `open`
+  createStream: (filePath, options) =>
+    fs.createWriteStream(filePath, { ...options, mode: 0o600 }),
 });
 ```
 
@@ -171,6 +166,7 @@ logger.console.info({ userId: 123, action: 'login' }, 'User action');
 // Output: {"timestamp":"2025-01-07T10:30:00.000Z","worker":"W0","tag":"info","message":"User action","userId":123,"action":"login"}
 
 // A leading non-null object is merged into the JSON record.
+// `timestamp`, `worker`, `tag`, and `message` stay owned by Metalog.
 // `null` and primitives become part of `message`.
 ```
 
@@ -197,14 +193,14 @@ await logger.rotate();
 const logger = await Logger.create({
   path: './log',
   home: process.cwd(),
-  crash: 'flush', // Flush on signals, exceptions, beforeExit, and exit
+  crash: 'flush', // Write buffered lines on process exit
 });
 
 logger.on('error', (error) => {
   console.error('Logger error:', error.message);
 });
 
-// Graceful shutdown
+// The application owns process signals
 process.on('SIGTERM', async () => {
   await logger.close();
   process.exit(0);
@@ -231,7 +227,7 @@ new Logger(options: LoggerOptions): Promise<Logger>
 - `close(): Promise<void>` - Close logger and flush remaining data
 - `rotate(): Promise<void>` - Manually trigger log rotation
 - `write(tag: LogTag, indent: number, args: unknown[]): void` - Low-level write method
-- `flush(callback?: (error?: Error) => void): void` - Flush buffer to disk
+- `flush(callback?: (error?: Error) => void): Promise<void>` - Flush buffer to disk
 
 #### Properties
 
@@ -243,9 +239,13 @@ new Logger(options: LoggerOptions): Promise<Logger>
 #### Events
 
 - `error` - File, directory, or rotation errors
-- `close` - Logger has closed
+- `close` - Logger has closed, or switched to the next file at midnight
 
-File writes after `close()` are skipped. Closing is safe if the stream is already destroyed.
+File writes after `close()` are skipped, stdout keeps working. Closing is safe if the stream is already destroyed.
+
+`flush()` resolves when the stream has written the data, it does not call `fsync`. Lines are never dropped while the stream is alive, so the buffer grows in memory if the disk is slower than the log flow.
+
+Handle the `error` event: a write error without a listener throws, as for any `EventEmitter`. Cleanup and rollover errors without a listener become process warnings.
 
 ### BufferedStream Class
 
@@ -256,8 +256,8 @@ const stream = new BufferedStream({
   flushInterval: 5000, // 5 second flush interval
 });
 
-stream.write(Buffer.from('data'));
-stream.flush();
+stream.write('data'); // string or Buffer
+await stream.flush();
 await stream.close();
 ```
 
@@ -343,11 +343,11 @@ const logger = await Logger.create({
 - Increase `flushInterval` frequency
 - Use selective logging with `toFile`/`toStdout`
 
-**Missing logs on crash:**
+**Missing logs on shutdown:**
 
-- Set `crash: 'flush'` option
-- Handle process signals properly
-- Use try/catch around critical operations
+- Call `await logger.close()` from the application's shutdown path
+- Set `crash: 'flush'` to save buffered lines on `process.exit()` and uncaught exceptions
+- Handle `SIGTERM` and `SIGINT` in the application: without a handler Node.js terminates with no `exit` event
 
 **Performance issues:**
 

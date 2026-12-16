@@ -34,8 +34,9 @@ interface FormatterOptions {
 
 export class BufferedStream extends EventEmitter {
   constructor(options: BufferedStreamOptions);
-  write(buffer: Buffer): void;
-  flush(callback?: (error?: Error) => void): void;
+  write(chunk: Buffer | string): void;
+  flush(callback?: (error?: Error) => void): Promise<void>;
+  flushSync(): void;
   close(): Promise<void>;
 }
 
@@ -84,7 +85,7 @@ export class Logger extends EventEmitter {
   close(): Promise<void>;
   rotate(): Promise<void>;
   write(tag: LogTag, indent: number, args: unknown[]): void;
-  flush(callback?: (error?: Error) => void): void;
+  flush(callback?: (error?: Error) => void): Promise<void>;
 }
 
 export function nowDays(): number;
