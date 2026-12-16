@@ -14,6 +14,7 @@
 - Log records that can not be serialized to JSON as text
 - Accept strings in `BufferedStream.write()`, add `flushSync()`
 - Optimize formatting and buffering
+- Do not strip `./` from errors and debug messages without `home`
 
 ## [4.0.4-prerelease][] - 2026-08-17
 

@@ -263,7 +263,7 @@ class BufferedStream extends EventEmitter {
 
 class Formatter {
   #worker = 'W0';
-  #home = './';
+  #home = '';
 
   constructor(options = {}) {
     const { worker, home } = options;

@@ -202,3 +202,10 @@ test('Formatter normalizeStack with undefined', () => {
     throw new Error('Undefined stack not handled');
   }
 });
+
+test('Formatter keeps relative paths without home', () => {
+  const formatter = new Formatter();
+  const text = 'see ../lib/a.js and ./b.js';
+  const formatted = formatter.format('error', 0, [text]);
+  if (formatted !== text) throw new Error('Relative path corrupted');
+});
