@@ -53,7 +53,7 @@
   },
   "dependencies": {
     "concolor": "^1.1.4",
-    "metautil": "^5.5.2"
+    "metautil": "git+https://github.com/metarhia/metautil.git#alternative"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",
